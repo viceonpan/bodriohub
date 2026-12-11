@@ -1,0 +1,27 @@
+{
+	"geode": "6.1.0",
+	"gd": {
+		"win": "2.2091",
+		"android": "2.2091",
+		"mac": "2.2091",
+		"ios": "2.2091"
+	},
+	"id": "viceonpan.bodrio-hub",
+	"name": "Bodrio Mod Hub",
+	"version": "v1.0.0",
+	"developer": "viceonpan",
+	"description": "Instala y actualiza mis mods desde mi pagina de GitHub, sin reinstalar a mano.",
+	"settings": {
+		"manifest-url": {
+			"type": "string",
+			"name": "URL del manifest",
+			"description": "Archivo manifest.json de tu pagina de mods (GitHub Pages).",
+			"default": "https://viceonpan.github.io/bodrio-mods/manifest.json"
+		},
+		"check-on-startup": {
+			"type": "bool",
+			"name": "Buscar actualizaciones al abrir el juego",
+			"default": true
+		}
+	}
+}
