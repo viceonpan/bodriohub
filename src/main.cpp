@@ -7,14 +7,19 @@
 #include <Geode/utils/async.hpp>
 #include <Geode/utils/file.hpp>
 #include <Geode/utils/general.hpp>
+#include <algorithm>
+#include <cctype>
+#include <map>
 #include <set>
 
 using namespace geode::prelude;
 
 // ---- Colores del tema (cambialos aqui para cambiar todo el look) ----
-static constexpr ccColor3B ACCENT_LIGHT = {235, 85, 105};
-static constexpr ccColor3B ACCENT_DARK  = {140, 36, 58};
-static constexpr ccColor3B ACCENT_TEXT  = {255, 150, 170};
+static constexpr ccColor3B COL_ACCENT  = {88, 130, 255};    // instalar
+static constexpr ccColor3B COL_UPDATE  = {255, 150, 40};    // actualizar
+static constexpr ccColor3B COL_OK      = {58, 190, 110};    // reiniciar / al dia
+static constexpr ccColor3B COL_CARD    = {33, 36, 62};
+static constexpr ccColor3B COL_MUTED   = {160, 165, 195};
 
 namespace hub {
 
@@ -66,6 +71,11 @@ inline std::vector<Entry> parse(std::string const& manifestUrl, matjson::Value c
     for (auto const& m : arr.unwrap()) {
         Entry e;
         e.id = m["id"].asString().unwrapOr("");
+        // Si en el manifest el id quedo con ".geode" al final, quitarlo (si no, el archivo se instalaria
+        // como "<id>.geode.geode" y el Hub nunca reconoceria el mod como instalado)
+        while (e.id.size() > 6 && e.id.compare(e.id.size() - 6, 6, ".geode") == 0) {
+            e.id.erase(e.id.size() - 6);
+        }
         auto u = m["url"].asString().unwrapOr("");
         if (e.id.empty() || u.empty()) continue;
         e.name = m["name"].asString().unwrapOr(e.id);
@@ -89,50 +99,77 @@ inline State stateOf(Entry const& e) {
     return State::UpToDate;
 }
 
-// Crea un sprite a partir de los bytes de una imagen (png/jpg)
+// Crea una textura a partir de los bytes de una imagen (png/jpg). Devuelve con 1 referencia.
 template <class T>
-inline CCSprite* spriteFromData(T const& data) {
-    CCSprite* spr = nullptr;
+inline CCTexture2D* textureFromData(T const& data) {
+    CCTexture2D* tex = nullptr;
     auto img = new CCImage();
     bool ok = img->initWithImageData(
         const_cast<void*>(static_cast<void const*>(data.data())),
         static_cast<int>(data.size()), CCImage::kFmtUnKnown, 0, 0, 8
     );
     if (ok) {
-        auto tex = new CCTexture2D();
-        if (tex->initWithImage(img)) spr = CCSprite::createWithTexture(tex);
-        tex->release();
+        auto t = new CCTexture2D();
+        if (t->initWithImage(img)) tex = t; else t->release();
     }
     img->release();
-    return spr;
+    return tex;
+}
+
+// Iconos ya descargados (para que al volver a abrir el Hub salgan al instante)
+inline std::map<std::string, Ref<CCTexture2D>>& iconCache() {
+    static std::map<std::string, Ref<CCTexture2D>> m;
+    return m;
 }
 
 } // namespace hub
 
+// ---------------------------------------------------------------- piezas de interfaz ----
+
+static CCScale9Sprite* roundRect(float w, float h, ccColor3B c, GLubyte opacity = 255) {
+    auto s = CCScale9Sprite::create("square02b_001.png", {0, 0, 80, 80});
+    s->setContentSize({w, h});
+    s->setColor(c);
+    s->setOpacity(opacity);
+    return s;
+}
+
+// Boton en forma de pastilla (se puede meter en un CCMenuItemSpriteExtra)
+static CCNode* makePill(std::string const& text, ccColor3B bg, float w, float h = 26.f, ccColor3B fg = {255, 255, 255}) {
+    auto n = CCNode::create();
+    n->setContentSize({w, h});
+    auto b = roundRect(w, h, bg);
+    b->setAnchorPoint({0, 0});
+    b->setPosition({0, 0});
+    n->addChild(b);
+    auto l = CCLabelBMFont::create(text.c_str(), "bigFont.fnt");
+    l->setColor(fg);
+    limitNodeWidth(l, w - 14.f, .5f, .15f);
+    l->setPosition({w / 2, h / 2});
+    n->addChild(l);
+    return n;
+}
+
 // Pantalla completa del Hub
 class HubLayer : public CCLayer {
 protected:
-    // medidas del marco (unidades de GD)
-    static constexpr float FW = 400.f;      // ancho del marco
-    static constexpr float HEADER_H = 32.f;
-    static constexpr float BODY_H = 182.f;
-    static constexpr float FOOTER_H = 26.f;
-    static constexpr float POST_W = 22.f;
-    static constexpr float LIST_W = 338.f;
-    static constexpr float LIST_H = 178.f;
-    static constexpr float ROW_H = 46.f;
+    static constexpr float CARD_H = 56.f;
+    static constexpr float ICON = 40.f;
 
     struct Row {
         hub::Entry e;
         size_t index = 0;
         bool busy = false;
-        CCNode* rowNode = nullptr;
+        bool iconFailed = false;
+        CCNode* card = nullptr;
         CCNode* iconHolder = nullptr;
         CCMenu* menu = nullptr;
         CCLabelBMFont* verLbl = nullptr;
+        CCScale9Sprite* verBg = nullptr;
         CCLabelBMFont* info = nullptr;
         CCMenuItemSpriteExtra* btn = nullptr;
         CCNode* extra = nullptr;
+        float nameRight = 0.f;
     };
 
     std::string m_manifestUrl;
@@ -142,82 +179,61 @@ protected:
     std::vector<std::unique_ptr<async::TaskHolder<web::WebResponse>>> m_iconTasks;
     CCNode* m_listRoot = nullptr;
     CCLabelBMFont* m_status = nullptr;
+    CCLabelBMFont* m_subtitle = nullptr;
+    CCMenu* m_topMenu = nullptr;
+    CCMenuItemSpriteExtra* m_allBtn = nullptr;
 
-    float m_cx = 0.f;
-    float m_bodyY0 = 0.f;
-
-    // ----- utilidades de dibujo -----
-    CCLayerColor* rect(float x, float y, float w, float h, ccColor4B c) {
-        auto r = CCLayerColor::create(c, w, h);
-        r->setPosition({x, y});
-        return r;
-    }
-    CCLayerGradient* grad(float x, float y, float w, float h, ccColor3B top, ccColor3B bottom) {
-        auto g = CCLayerGradient::create(
-            ccc4(top.r, top.g, top.b, 255), ccc4(bottom.r, bottom.g, bottom.b, 255)
-        );
-        g->setContentSize({w, h});
-        g->setPosition({x, y});
-        return g;
-    }
+    float m_w = 0.f;
+    float m_h = 0.f;
+    float m_cardW = 0.f;
+    float m_listH = 0.f;
+    float m_listCy = 0.f;
 
     bool init() override {
         if (!CCLayer::init()) return false;
         this->setKeypadEnabled(true);
 
         auto size = CCDirector::get()->getWinSize();
-        m_cx = size.width / 2;
-        float left = m_cx - FW / 2;
-        float top = size.height - 33.f;
-        float headerY0 = top - HEADER_H;
-        m_bodyY0 = headerY0 - BODY_H;
-        float footerY0 = m_bodyY0 - FOOTER_H;
+        m_w = size.width;
+        m_h = size.height;
+        m_cardW = std::min(m_w - 90.f, 480.f);
+        m_listH = m_h - 80.f;
+        m_listCy = 18.f + m_listH / 2;
 
-        // fondo gris oscuro
-        this->addChild(CCLayerColor::create(ccc4(40, 41, 45, 255), size.width, size.height), -10);
+        // fondo: degradado oscuro
+        auto bg = CCLayerGradient::create(ccc4(26, 28, 48, 255), ccc4(12, 13, 24, 255));
+        bg->setContentSize(size);
+        this->addChild(bg, -10);
 
-        // contorno blanco del marco
-        this->addChild(rect(left - 2.5f, footerY0 - 2.5f, FW + 5.f, top - footerY0 + 5.f, ccc4(255, 255, 255, 255)));
-        // cuerpo oscuro
-        this->addChild(rect(left, m_bodyY0, FW, BODY_H, ccc4(22, 24, 32, 255)));
-        this->addChild(rect(left + POST_W + 1.f, m_bodyY0, FW - 2 * POST_W - 2.f, BODY_H, ccc4(32, 34, 46, 255)));
-        // postes laterales
-        this->addChild(grad(left, m_bodyY0, POST_W, BODY_H, ACCENT_LIGHT, ACCENT_DARK));
-        this->addChild(grad(left + FW - POST_W, m_bodyY0, POST_W, BODY_H, ACCENT_LIGHT, ACCENT_DARK));
-        // cabecera y pie
-        this->addChild(grad(left, headerY0, FW, HEADER_H, ACCENT_LIGHT, ACCENT_DARK));
-        this->addChild(grad(left, footerY0, FW, FOOTER_H, ACCENT_LIGHT, ACCENT_DARK));
-        this->addChild(rect(left, headerY0 - 1.f, FW, 1.5f, ccc4(0, 0, 0, 200)));
-        this->addChild(rect(left, m_bodyY0 - 0.5f, FW, 1.5f, ccc4(0, 0, 0, 200)));
-        // detalle del pie (pestana central)
-        this->addChild(rect(m_cx - 25.f, footerY0 - 6.f, 50.f, 8.f, ccc4(ACCENT_DARK.r, ACCENT_DARK.g, ACCENT_DARK.b, 255)));
-
+        // cabecera
         auto title = CCLabelBMFont::create("Bodrio Mod Hub", "bigFont.fnt");
-        title->setScale(.75f);
-        title->setPosition({m_cx, headerY0 + HEADER_H / 2});
+        title->setAnchorPoint({0, .5f});
+        title->setScale(.7f);
+        title->setPosition({64.f, m_h - 24.f});
         this->addChild(title);
 
-        // menu: volver, refrescar, actualizar todo
-        auto menu = CCMenu::create();
-        menu->setPosition({0, 0});
-        this->addChild(menu);
+        m_subtitle = CCLabelBMFont::create("Conectando...", "chatFont.fnt");
+        m_subtitle->setAnchorPoint({0, .5f});
+        m_subtitle->setScale(.85f);
+        m_subtitle->setColor(COL_MUTED);
+        m_subtitle->setPosition({64.f, m_h - 46.f});
+        this->addChild(m_subtitle);
+
+        m_topMenu = CCMenu::create();
+        m_topMenu->setPosition({0, 0});
+        this->addChild(m_topMenu);
 
         auto backSpr = CCSprite::createWithSpriteFrameName("GJ_arrow_03_001.png");
+        backSpr->setScale(.8f);
         auto backBtn = CCMenuItemSpriteExtra::create(backSpr, this, menu_selector(HubLayer::onBack));
-        backBtn->setPosition({25.f, size.height - 25.f});
-        menu->addChild(backBtn);
+        backBtn->setPosition({30.f, m_h - 32.f});
+        m_topMenu->addChild(backBtn);
 
         auto refSpr = CCSprite::createWithSpriteFrameName("GJ_updateBtn_001.png");
         limitNodeSize(refSpr, {30.f, 30.f}, 1.f, .1f);
         auto refBtn = CCMenuItemSpriteExtra::create(refSpr, this, menu_selector(HubLayer::onRefresh));
-        refBtn->setPosition({size.width - 30.f, size.height - 24.f});
-        menu->addChild(refBtn);
-
-        auto allSpr = ButtonSprite::create("Actualizar todo", "goldFont.fnt", "GJ_button_04.png", .8f);
-        allSpr->setScale(.8f);
-        auto allBtn = CCMenuItemSpriteExtra::create(allSpr, this, menu_selector(HubLayer::onUpdateAll));
-        allBtn->setPosition({m_cx, 20.f});
-        menu->addChild(allBtn);
+        refBtn->setPosition({m_w - 32.f, m_h - 32.f});
+        m_topMenu->addChild(refBtn);
 
         this->loadManifest();
         return true;
@@ -229,13 +245,18 @@ protected:
         m_iconTasks.clear();
         m_listTask = std::make_unique<async::TaskHolder<web::WebResponse>>();
         m_rows.clear();
+        if (m_allBtn) {
+            m_allBtn->removeFromParent();
+            m_allBtn = nullptr;
+        }
         if (m_listRoot) m_listRoot->removeFromParent();
         m_listRoot = CCNode::create();
         this->addChild(m_listRoot);
+        m_subtitle->setString("Conectando...");
 
         m_status = CCLabelBMFont::create("Conectando...", "bigFont.fnt");
         m_status->setScale(.5f);
-        m_status->setPosition({m_cx, m_bodyY0 + BODY_H / 2});
+        m_status->setPosition({m_w / 2, m_listCy});
         m_listRoot->addChild(m_status);
 
         m_manifestUrl = hub::manifestURL();
@@ -257,19 +278,20 @@ protected:
             m_status->setString(msg.c_str());
             m_status->setColor({255, 100, 100});
         }
+        m_subtitle->setString("Sin conexion");
     }
 
     void buildList(std::vector<hub::Entry> entries) {
         m_status->removeFromParent();
         m_status = nullptr;
 
-        auto scroll = ScrollLayer::create({LIST_W, LIST_H});
+        auto scroll = ScrollLayer::create({m_cardW, m_listH});
         scroll->m_contentLayer->setLayout(
             ColumnLayout::create()
                 ->setAxisReverse(true)
                 ->setAxisAlignment(AxisAlignment::End)
-                ->setAutoGrowAxis(LIST_H)
-                ->setGap(0.f)
+                ->setAutoGrowAxis(m_listH)
+                ->setGap(8.f)
         );
 
         for (auto& e : entries) {
@@ -277,94 +299,165 @@ protected:
             row->e = std::move(e);
             row->index = m_rows.size();
             scroll->m_contentLayer->addChild(this->makeRow(*row));
-            this->refresh(*row);
             m_rows.push_back(std::move(row));
         }
+        for (auto& r : m_rows) this->refresh(*r);
         scroll->m_contentLayer->updateLayout();
         scroll->scrollToTop();
 
         scroll->ignoreAnchorPointForPosition(false);
         scroll->setAnchorPoint({.5f, .5f});
-        float listCx = m_cx - FW / 2 + POST_W + 2.f + LIST_W / 2;
-        scroll->setPosition({listCx, m_bodyY0 + BODY_H / 2});
+        scroll->setPosition({m_w / 2, m_listCy});
         m_listRoot->addChild(scroll);
 
         auto bar = Scrollbar::create(scroll);
-        bar->setPosition({m_cx + FW / 2 - POST_W - 6.f, m_bodyY0 + BODY_H / 2});
+        bar->setPosition({m_w / 2 + m_cardW / 2 + 14.f, m_listCy});
         m_listRoot->addChild(bar);
+
+        this->updateHeader();
     }
 
-    // ----- filas -----
+    void updateHeader() {
+        if (!m_topMenu || !m_subtitle) return;
+        size_t upd = 0;
+        for (auto& r : m_rows) {
+            if (!r->busy && hub::stateOf(r->e) == hub::State::Update) upd++;
+        }
+        m_subtitle->setString(fmt::format("{} mods  |  {} actualizaciones", m_rows.size(), upd).c_str());
+
+        if (m_allBtn) {
+            m_allBtn->removeFromParent();
+            m_allBtn = nullptr;
+        }
+        if (upd > 0) {
+            auto pill = makePill(fmt::format("Actualizar todo ({})", upd), COL_UPDATE, 140.f, 26.f);
+            m_allBtn = CCMenuItemSpriteExtra::create(pill, this, menu_selector(HubLayer::onUpdateAll));
+            m_allBtn->setPosition({m_w - 118.f, m_h - 32.f});
+            m_topMenu->addChild(m_allBtn);
+        }
+    }
+
+    // ----- tarjetas -----
     CCNode* makePlaceholder(std::string const& name) {
         auto holder = CCNode::create();
-        auto bg = CCScale9Sprite::create("square02b_001.png", {0, 0, 80, 80});
-        bg->setContentSize({32.f, 32.f});
-        bg->setColor(ACCENT_DARK);
-        holder->addChild(bg);
         char c = (!name.empty() && static_cast<unsigned char>(name[0]) < 128)
             ? static_cast<char>(toupper(static_cast<unsigned char>(name[0]))) : '?';
         auto lbl = CCLabelBMFont::create(std::string(1, c).c_str(), "bigFont.fnt");
-        lbl->setScale(.7f);
+        lbl->setScale(.8f);
+        lbl->setColor(COL_ACCENT);
         holder->addChild(lbl);
         return holder;
     }
 
-    CCNode* makeRow(Row& r) {
-        auto row = CCNode::create();
-        row->setContentSize({LIST_W, ROW_H});
-        r.rowNode = row;
+    void setIcon(Row& r, CCTexture2D* tex) {
+        auto spr = CCSprite::createWithTexture(tex);
+        limitNodeSize(spr, {ICON - 4.f, ICON - 4.f}, 1.f, .02f);
+        r.iconHolder->removeAllChildrenWithCleanup(true);
+        r.iconHolder->addChild(spr);
+    }
 
-        row->addChild(rect(0, 0, LIST_W, ROW_H,
-            r.index % 2 ? ccc4(46, 48, 64, 255) : ccc4(38, 40, 54, 255)));
+    void markIconFailed(Row& r) {
+        r.iconFailed = true;
+        // puntito rojo con "!" en la esquina del icono: no se pudo descargar la imagen
+        auto dot = roundRect(14.f, 14.f, {220, 60, 60});
+        dot->setPosition({ICON / 2 - 2.f, ICON / 2 - 2.f});
+        r.iconHolder->addChild(dot, 5);
+        auto ex = CCLabelBMFont::create("!", "bigFont.fnt");
+        ex->setScale(.35f);
+        ex->setPosition({ICON / 2 - 2.f, ICON / 2 - 2.f});
+        r.iconHolder->addChild(ex, 6);
+    }
+
+    CCNode* makeRow(Row& r) {
+        auto card = CCNode::create();
+        card->setContentSize({m_cardW, CARD_H});
+        r.card = card;
+
+        auto bg = roundRect(m_cardW, CARD_H, COL_CARD);
+        bg->setAnchorPoint({0, 0});
+        bg->setPosition({0, 0});
+        card->addChild(bg);
+
+        // caja del icono
+        auto box = roundRect(ICON, ICON, {20, 22, 38});
+        box->setPosition({32.f, CARD_H / 2});
+        card->addChild(box);
 
         r.iconHolder = CCNode::create();
-        r.iconHolder->setPosition({26.f, ROW_H / 2});
+        r.iconHolder->setPosition({32.f, CARD_H / 2});
         r.iconHolder->addChild(this->makePlaceholder(r.e.name));
-        row->addChild(r.iconHolder);
+        card->addChild(r.iconHolder);
 
+        // nombre + etiqueta de version
         auto nameLbl = CCLabelBMFont::create(r.e.name.c_str(), "bigFont.fnt");
         nameLbl->setAnchorPoint({0, .5f});
-        nameLbl->setPosition({52.f, ROW_H - 14.f});
-        limitNodeWidth(nameLbl, 170.f, .55f, .2f);
-        row->addChild(nameLbl);
+        nameLbl->setPosition({64.f, CARD_H - 17.f});
+        limitNodeWidth(nameLbl, m_cardW - 64.f - 100.f - 70.f, .5f, .2f);
+        card->addChild(nameLbl);
+        r.nameRight = 64.f + nameLbl->getScaledContentWidth();
 
+        r.verBg = roundRect(40.f, 14.f, {54, 58, 98});
+        r.verBg->setAnchorPoint({0, .5f});
+        card->addChild(r.verBg);
         r.verLbl = CCLabelBMFont::create("", "chatFont.fnt");
-        r.verLbl->setAnchorPoint({0, .5f});
         r.verLbl->setScale(.6f);
-        r.verLbl->setColor(ACCENT_TEXT);
-        r.verLbl->setPosition({52.f + nameLbl->getScaledContentWidth() + 6.f, ROW_H - 14.f});
-        row->addChild(r.verLbl);
+        r.verLbl->setColor({190, 196, 235});
+        card->addChild(r.verLbl);
 
+        // descripcion / estado
         r.info = CCLabelBMFont::create("", "chatFont.fnt");
         r.info->setAnchorPoint({0, .5f});
-        r.info->setPosition({52.f, 13.f});
-        row->addChild(r.info);
+        r.info->setPosition({64.f, 16.f});
+        card->addChild(r.info);
 
         r.menu = CCMenu::create();
         r.menu->setPosition({0, 0});
-        row->addChild(r.menu);
+        card->addChild(r.menu);
 
-        // icono opcional descargado del manifest
+        // icono (con cache; si falla se marca con un "!" rojo)
         if (!r.e.icon.empty()) {
-            auto h = std::make_unique<async::TaskHolder<web::WebResponse>>();
-            Row* rp = &r;
-            h->spawn(web::WebRequest().get(r.e.icon), [rp](web::WebResponse res) {
-                if (!res.ok()) return;
-                auto spr = hub::spriteFromData(res.data());
-                if (!spr) return;
-                limitNodeSize(spr, {32.f, 32.f}, 1.f, .05f);
-                rp->iconHolder->removeAllChildrenWithCleanup(true);
-                rp->iconHolder->addChild(spr);
-            });
-            m_iconTasks.push_back(std::move(h));
+            auto& cache = hub::iconCache();
+            auto it = cache.find(r.e.icon);
+            if (it != cache.end()) {
+                this->setIcon(r, it->second);
+            } else {
+                auto h = std::make_unique<async::TaskHolder<web::WebResponse>>();
+                Row* rp = &r;
+                std::string url = r.e.icon;
+                h->spawn(web::WebRequest().get(url), [this, rp, url](web::WebResponse res) {
+                    if (!res.ok()) {
+                        log::warn("Icono {}: HTTP {}", url, res.code());
+                        return this->markIconFailed(*rp);
+                    }
+                    auto tex = hub::textureFromData(res.data());
+                    if (!tex) {
+                        log::warn("Icono {}: la imagen no es valida", url);
+                        return this->markIconFailed(*rp);
+                    }
+                    hub::iconCache()[url] = Ref<CCTexture2D>(tex);
+                    tex->release();
+                    this->setIcon(*rp, hub::iconCache()[url]);
+                });
+                m_iconTasks.push_back(std::move(h));
+            }
         }
-        return row;
+        return card;
+    }
+
+    void setVersion(Row& r, std::string const& text) {
+        r.verLbl->setString(text.c_str());
+        float w = r.verLbl->getScaledContentWidth() + 14.f;
+        float x = r.nameRight + 8.f;
+        float y = CARD_H - 17.f;
+        r.verBg->setContentSize({w, 14.f});
+        r.verBg->setPosition({x, y});
+        r.verLbl->setPosition({x + w / 2, y});
     }
 
     void setInfo(Row& r, std::string const& text, ccColor3B color) {
         r.info->setString(text.c_str());
         r.info->setColor(color);
-        limitNodeWidth(r.info, LIST_W - 52.f - 70.f, .6f, .25f);
+        limitNodeWidth(r.info, m_cardW - 64.f - 110.f, .65f, .25f);
     }
 
     // Actualiza texto y control (boton/icono) segun el estado actual del mod
@@ -374,60 +467,53 @@ protected:
         if (r.extra) { r.extra->removeFromParent(); r.extra = nullptr; }
 
         auto mod = Loader::get()->getInstalledMod(r.e.id);
-        r.verLbl->setString(hub::vstr(mod ? mod->getVersion().toVString() : r.e.version).c_str());
+        this->setVersion(r, hub::vstr(mod ? mod->getVersion().toVString() : r.e.version));
 
-        ccColor3B grey = {200, 202, 215};
-        CCPoint pos = {LIST_W - 28.f, ROW_H / 2};
+        CCPoint pos = {m_cardW - 54.f, CARD_H / 2};
 
-        auto addDownload = [&]() {
-            auto spr = CCSprite::createWithSpriteFrameName("GJ_downloadBtn_001.png");
-            limitNodeSize(spr, {30.f, 30.f}, 1.f, .1f);
-            r.btn = CCMenuItemSpriteExtra::create(spr, this, menu_selector(HubLayer::onAction));
+        auto addButton = [&](std::string const& text, ccColor3B col) {
+            r.btn = CCMenuItemSpriteExtra::create(
+                makePill(text, col, 88.f, 28.f), this, menu_selector(HubLayer::onAction)
+            );
             r.btn->setTag(static_cast<int>(r.index));
             r.btn->setPosition(pos);
             r.menu->addChild(r.btn);
         };
 
         if (r.busy) {
-            this->setInfo(r, "Descargando...", ACCENT_TEXT);
+            this->setInfo(r, "Descargando...", COL_ACCENT);
             auto spin = CCSprite::createWithSpriteFrameName("loadingCircle.png");
             limitNodeSize(spin, {22.f, 22.f}, 1.f, .1f);
             spin->setPosition(pos);
             spin->runAction(CCRepeatForever::create(CCRotateBy::create(1.f, 360.f)));
-            r.rowNode->addChild(spin);
+            r.card->addChild(spin);
             r.extra = spin;
             return;
         }
 
         switch (hub::stateOf(r.e)) {
             case State::New:
-                this->setInfo(r, r.e.description, grey);
-                addDownload();
+                this->setInfo(r, r.e.description, COL_MUTED);
+                addButton("Instalar", COL_ACCENT);
                 break;
             case State::Update:
-                this->setInfo(r, fmt::format("Actualizacion: {} -> {}",
-                    mod ? mod->getVersion().toVString() : "?", hub::vstr(r.e.version)), ACCENT_TEXT);
-                addDownload();
+                this->setInfo(r, fmt::format("Actualizacion disponible: {}",
+                    hub::vstr(r.e.version)), COL_UPDATE);
+                addButton("Actualizar", COL_UPDATE);
                 break;
             case State::UpToDate: {
-                this->setInfo(r, r.e.description, grey);
-                auto ok = CCSprite::createWithSpriteFrameName("GJ_completesIcon_001.png");
-                limitNodeSize(ok, {24.f, 24.f}, 1.f, .1f);
-                ok->setPosition(pos);
-                r.rowNode->addChild(ok);
-                r.extra = ok;
+                this->setInfo(r, r.e.description, COL_MUTED);
+                auto pill = makePill("Al dia", {48, 52, 84}, 88.f, 28.f, {150, 156, 195});
+                pill->setAnchorPoint({.5f, .5f});
+                pill->setPosition(pos);
+                r.card->addChild(pill);
+                r.extra = pill;
                 break;
             }
-            case State::Restart: {
-                this->setInfo(r, "Reinicia el juego para aplicar", ACCENT_TEXT);
-                auto spr = ButtonSprite::create("Reiniciar", "goldFont.fnt", "GJ_button_01.png", .8f);
-                spr->setScale(.6f);
-                r.btn = CCMenuItemSpriteExtra::create(spr, this, menu_selector(HubLayer::onAction));
-                r.btn->setTag(static_cast<int>(r.index));
-                r.btn->setPosition({LIST_W - 40.f, ROW_H / 2});
-                r.menu->addChild(r.btn);
+            case State::Restart:
+                this->setInfo(r, "Reinicia el juego para aplicar", COL_OK);
+                addButton("Reiniciar", COL_OK);
                 break;
-            }
         }
     }
 
@@ -465,12 +551,14 @@ protected:
         r.busy = false;
         this->refresh(r);
         this->setInfo(r, msg, {255, 110, 110});
+        this->updateHeader();
     }
 
     void download(Row& r) {
         if (r.busy) return;
         r.busy = true;
         this->refresh(r);
+        this->updateHeader();
 
         auto holder = std::make_unique<async::TaskHolder<web::WebResponse>>();
         Row* rp = &r;
@@ -496,6 +584,7 @@ protected:
                 hub::pendingRestart().insert(rp->e.id);
                 rp->busy = false;
                 this->refresh(*rp);
+                this->updateHeader();
             }
         );
         m_dlTasks.push_back(std::move(holder));
