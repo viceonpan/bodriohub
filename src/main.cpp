@@ -100,20 +100,30 @@ inline State stateOf(Entry const& e) {
 }
 
 // Crea una textura a partir de los bytes de una imagen (png/jpg). Devuelve con 1 referencia.
+// Primero deja que el juego adivine el formato; si falla, reintenta con el formato que dice la cabecera.
 template <class T>
 inline CCTexture2D* textureFromData(T const& data) {
-    CCTexture2D* tex = nullptr;
-    auto img = new CCImage();
-    bool ok = img->initWithImageData(
-        const_cast<void*>(static_cast<void const*>(data.data())),
-        static_cast<int>(data.size()), CCImage::kFmtUnKnown, 0, 0, 8
-    );
-    if (ok) {
-        auto t = new CCTexture2D();
-        if (t->initWithImage(img)) tex = t; else t->release();
-    }
-    img->release();
-    return tex;
+    auto attempt = [&](auto fmt) -> CCTexture2D* {
+        CCTexture2D* tex = nullptr;
+        auto img = new CCImage();
+        bool ok = img->initWithImageData(
+            const_cast<void*>(static_cast<void const*>(data.data())),
+            static_cast<int>(data.size()), fmt, 0, 0, 8
+        );
+        if (ok) {
+            auto t = new CCTexture2D();
+            if (t->initWithImage(img)) tex = t; else t->release();
+        }
+        img->release();
+        return tex;
+    };
+    if (auto t = attempt(CCImage::kFmtUnKnown)) return t;
+
+    auto bytes = static_cast<unsigned char const*>(static_cast<void const*>(data.data()));
+    size_t n = data.size();
+    if (n > 8 && bytes[0] == 0x89 && bytes[1] == 'P') return attempt(CCImage::kFmtPng);
+    if (n > 3 && bytes[0] == 0xFF && bytes[1] == 0xD8) return attempt(CCImage::kFmtJpg);
+    return nullptr;
 }
 
 // Iconos ya descargados (para que al volver a abrir el Hub salgan al instante)
@@ -126,19 +136,28 @@ inline std::map<std::string, Ref<CCTexture2D>>& iconCache() {
 
 // ---------------------------------------------------------------- piezas de interfaz ----
 
-static CCScale9Sprite* roundRect(float w, float h, ccColor3B c, GLubyte opacity = 255) {
-    auto s = CCScale9Sprite::create("square02b_001.png", {0, 0, 80, 80});
-    s->setContentSize({w, h});
-    s->setColor(c);
-    s->setOpacity(opacity);
-    return s;
+// Rectangulo redondeado. El sprite tiene esquinas de ~12 px fijas, asi que para radios chicos se crea
+// mas grande y se escala hacia abajo (si no, los rectangulos pequenos salen como cuadrados enormes).
+static CCScale9Sprite* roundRect(float w, float h, ccColor3B c, GLubyte opacity = 255, float radius = 8.f) {
+    float s = std::min(1.f, radius / 12.f);
+    auto sp = CCScale9Sprite::create("square02b_001.png", {0, 0, 80, 80}, {12, 12, 56, 56});
+    sp->setContentSize({w / s, h / s});
+    sp->setScale(s);
+    sp->setColor(c);
+    sp->setOpacity(opacity);
+    return sp;
+}
+
+static void resizeRound(CCScale9Sprite* sp, float w, float h) {
+    float s = sp->getScale();
+    sp->setContentSize({w / s, h / s});
 }
 
 // Boton en forma de pastilla (se puede meter en un CCMenuItemSpriteExtra)
 static CCNode* makePill(std::string const& text, ccColor3B bg, float w, float h = 26.f, ccColor3B fg = {255, 255, 255}) {
     auto n = CCNode::create();
     n->setContentSize({w, h});
-    auto b = roundRect(w, h, bg);
+    auto b = roundRect(w, h, bg, 255, std::max(4.f, h * .36f));
     b->setAnchorPoint({0, 0});
     b->setPosition({0, 0});
     n->addChild(b);
@@ -161,6 +180,7 @@ protected:
         size_t index = 0;
         bool busy = false;
         bool iconFailed = false;
+        std::string iconErr;
         CCNode* card = nullptr;
         CCNode* iconHolder = nullptr;
         CCMenu* menu = nullptr;
@@ -356,16 +376,25 @@ protected:
         r.iconHolder->addChild(spr);
     }
 
-    void markIconFailed(Row& r) {
+    void markIconFailed(Row& r, std::string const& why) {
+        if (r.iconFailed) return;
         r.iconFailed = true;
-        // puntito rojo con "!" en la esquina del icono: no se pudo descargar la imagen
-        auto dot = roundRect(14.f, 14.f, {220, 60, 60});
+        r.iconErr = why;
+        // puntito rojo con "!" en la esquina del icono: no se pudo cargar la imagen
+        auto dot = roundRect(14.f, 14.f, {220, 60, 60}, 255, 5.f);
         dot->setPosition({ICON / 2 - 2.f, ICON / 2 - 2.f});
         r.iconHolder->addChild(dot, 5);
         auto ex = CCLabelBMFont::create("!", "bigFont.fnt");
         ex->setScale(.35f);
         ex->setPosition({ICON / 2 - 2.f, ICON / 2 - 2.f});
         r.iconHolder->addChild(ex, 6);
+        if (!r.busy) this->refresh(r);   // muestra el motivo en la linea de descripcion
+    }
+
+    // Descripcion; si el icono fallo, se agrega el motivo en rojo claro para poder diagnosticarlo
+    std::string describe(Row const& r) {
+        if (!r.iconFailed) return r.e.description;
+        return r.e.description + "   [icono: " + r.iconErr + "]";
     }
 
     CCNode* makeRow(Row& r) {
@@ -373,13 +402,13 @@ protected:
         card->setContentSize({m_cardW, CARD_H});
         r.card = card;
 
-        auto bg = roundRect(m_cardW, CARD_H, COL_CARD);
+        auto bg = roundRect(m_cardW, CARD_H, COL_CARD, 255, 12.f);
         bg->setAnchorPoint({0, 0});
         bg->setPosition({0, 0});
         card->addChild(bg);
 
         // caja del icono
-        auto box = roundRect(ICON, ICON, {20, 22, 38});
+        auto box = roundRect(ICON, ICON, {20, 22, 38}, 255, 9.f);
         box->setPosition({32.f, CARD_H / 2});
         card->addChild(box);
 
@@ -396,7 +425,7 @@ protected:
         card->addChild(nameLbl);
         r.nameRight = 64.f + nameLbl->getScaledContentWidth();
 
-        r.verBg = roundRect(40.f, 14.f, {54, 58, 98});
+        r.verBg = roundRect(40.f, 14.f, {54, 58, 98}, 255, 5.f);
         r.verBg->setAnchorPoint({0, .5f});
         card->addChild(r.verBg);
         r.verLbl = CCLabelBMFont::create("", "chatFont.fnt");
@@ -427,12 +456,12 @@ protected:
                 h->spawn(web::WebRequest().get(url), [this, rp, url](web::WebResponse res) {
                     if (!res.ok()) {
                         log::warn("Icono {}: HTTP {}", url, res.code());
-                        return this->markIconFailed(*rp);
+                        return this->markIconFailed(*rp, fmt::format("HTTP {}", res.code()));
                     }
                     auto tex = hub::textureFromData(res.data());
                     if (!tex) {
                         log::warn("Icono {}: la imagen no es valida", url);
-                        return this->markIconFailed(*rp);
+                        return this->markIconFailed(*rp, "imagen no valida");
                     }
                     hub::iconCache()[url] = Ref<CCTexture2D>(tex);
                     tex->release();
@@ -449,7 +478,7 @@ protected:
         float w = r.verLbl->getScaledContentWidth() + 14.f;
         float x = r.nameRight + 8.f;
         float y = CARD_H - 17.f;
-        r.verBg->setContentSize({w, 14.f});
+        resizeRound(r.verBg, w, 14.f);
         r.verBg->setPosition({x, y});
         r.verLbl->setPosition({x + w / 2, y});
     }
@@ -493,7 +522,7 @@ protected:
 
         switch (hub::stateOf(r.e)) {
             case State::New:
-                this->setInfo(r, r.e.description, COL_MUTED);
+                this->setInfo(r, this->describe(r), r.iconFailed ? ccColor3B{255, 160, 160} : COL_MUTED);
                 addButton("Instalar", COL_ACCENT);
                 break;
             case State::Update:
@@ -502,7 +531,7 @@ protected:
                 addButton("Actualizar", COL_UPDATE);
                 break;
             case State::UpToDate: {
-                this->setInfo(r, r.e.description, COL_MUTED);
+                this->setInfo(r, this->describe(r), r.iconFailed ? ccColor3B{255, 160, 160} : COL_MUTED);
                 auto pill = makePill("Al dia", {48, 52, 84}, 88.f, 28.f, {150, 156, 195});
                 pill->setAnchorPoint({.5f, .5f});
                 pill->setPosition(pos);
