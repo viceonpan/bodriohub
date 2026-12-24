@@ -8,7 +8,7 @@
 	},
 	"id": "viceonpan.bodrio-hub",
 	"name": "Bodrio Mod Hub",
-	"version": "v1.1.2",
+	"version": "v1.2.0",
 	"developer": "viceonpan",
 	"description": "Instala y actualiza mis mods desde mi pagina de GitHub, sin reinstalar a mano.",
 	"settings": {
