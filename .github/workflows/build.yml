@@ -55,13 +55,28 @@ jobs:
           name: Build Output
           path: ${{ steps.build.outputs.build-output }}
 
+      - name: Prepare release metadata
+        id: meta
+        if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
+        shell: bash
+        run: |
+          if [ "${{ github.ref_type }}" = "tag" ]; then
+            echo "tag=${{ github.ref_name }}" >> "$GITHUB_OUTPUT"
+            echo "name=Geode Mod ${{ github.ref_name }}" >> "$GITHUB_OUTPUT"
+            echo "prerelease=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "tag=build-${{ github.run_number }}" >> "$GITHUB_OUTPUT"
+            echo "name=Build #${{ github.run_number }} (${{ github.ref_name }})" >> "$GITHUB_OUTPUT"
+            echo "prerelease=true" >> "$GITHUB_OUTPUT"
+          fi
+
       - name: Publish to GitHub Release
         if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
         uses: softprops/action-gh-release@v3
         with:
-          tag_name: ${{ github.ref_type == 'tag' && github.ref_name || format('build-{0}', github.run_number) }}
-          name: ${{ github.ref_type == 'tag' && format('Geode Mod {0}', github.ref_name) || format('Build #{0} ({1})', github.run_number, github.ref_name) }}
+          tag_name: ${{ steps.meta.outputs.tag }}
+          name: ${{ steps.meta.outputs.name }}
           files: ${{ steps.build.outputs.build-output }}/*
-          prerelease: ${{ github.ref_type != 'tag' }}
+          prerelease: ${{ fromJSON(steps.meta.outputs.prerelease) }}
           generate_release_notes: true
           fail_on_unmatched_files: true
