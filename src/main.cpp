@@ -220,39 +220,63 @@ protected:
         m_listH = m_h - 80.f;
         m_listCy = 18.f + m_listH / 2;
 
-        // fondo: degradado oscuro
-        auto bg = CCLayerGradient::create(ccc4(26, 28, 48, 255), ccc4(12, 13, 24, 255));
-        bg->setContentSize(size);
+        this->setID("hub-layer");
+
+        // fondo estandar de GD (el degradado azul de los menus)
+        auto bg = CCSprite::create("GJ_gradientBG.png");
+        bg->setAnchorPoint({0, 0});
+        bg->setScaleX(m_w / bg->getContentWidth());
+        bg->setScaleY(m_h / bg->getContentHeight());
+        bg->setColor({0, 102, 255});
+        bg->setID("background");
         this->addChild(bg, -10);
+
+        // arte lateral de las esquinas, como en los menus de GD
+        auto sideL = CCSprite::createWithSpriteFrameName("GJ_sideArt_001.png");
+        sideL->setAnchorPoint({0, 0});
+        sideL->setPosition({-1.f, -1.f});
+        sideL->setID("side-art-left");
+        this->addChild(sideL, -5);
+        auto sideR = CCSprite::createWithSpriteFrameName("GJ_sideArt_001.png");
+        sideR->setFlipX(true);
+        sideR->setAnchorPoint({1, 0});
+        sideR->setPosition({m_w + 1.f, -1.f});
+        sideR->setID("side-art-right");
+        this->addChild(sideR, -5);
 
         // cabecera
         auto title = CCLabelBMFont::create("Bodrio Mod Hub", "bigFont.fnt");
         title->setAnchorPoint({0, .5f});
         title->setScale(.7f);
         title->setPosition({64.f, m_h - 24.f});
+        title->setID("title");
         this->addChild(title);
 
         m_subtitle = CCLabelBMFont::create("Conectando...", "chatFont.fnt");
         m_subtitle->setAnchorPoint({0, .5f});
         m_subtitle->setScale(.85f);
-        m_subtitle->setColor(COL_MUTED);
+        m_subtitle->setColor({225, 235, 255});
         m_subtitle->setPosition({64.f, m_h - 46.f});
+        m_subtitle->setID("subtitle");
         this->addChild(m_subtitle);
 
         m_topMenu = CCMenu::create();
         m_topMenu->setPosition({0, 0});
+        m_topMenu->setID("top-menu");
         this->addChild(m_topMenu);
 
         auto backSpr = CCSprite::createWithSpriteFrameName("GJ_arrow_03_001.png");
         backSpr->setScale(.8f);
         auto backBtn = CCMenuItemSpriteExtra::create(backSpr, this, menu_selector(HubLayer::onBack));
         backBtn->setPosition({30.f, m_h - 32.f});
+        backBtn->setID("back-button");
         m_topMenu->addChild(backBtn);
 
         auto refSpr = CCSprite::createWithSpriteFrameName("GJ_updateBtn_001.png");
         limitNodeSize(refSpr, {30.f, 30.f}, 1.f, .1f);
         auto refBtn = CCMenuItemSpriteExtra::create(refSpr, this, menu_selector(HubLayer::onRefresh));
         refBtn->setPosition({m_w - 32.f, m_h - 32.f});
+        refBtn->setID("refresh-button");
         m_topMenu->addChild(refBtn);
 
         this->loadManifest();
@@ -271,12 +295,14 @@ protected:
         }
         if (m_listRoot) m_listRoot->removeFromParent();
         m_listRoot = CCNode::create();
+        m_listRoot->setID("list-root");
         this->addChild(m_listRoot);
         m_subtitle->setString("Conectando...");
 
         m_status = CCLabelBMFont::create("Conectando...", "bigFont.fnt");
         m_status->setScale(.5f);
         m_status->setPosition({m_w / 2, m_listCy});
+        m_status->setID("status-label");
         m_listRoot->addChild(m_status);
 
         m_manifestUrl = hub::manifestURL();
@@ -328,10 +354,13 @@ protected:
         scroll->ignoreAnchorPointForPosition(false);
         scroll->setAnchorPoint({.5f, .5f});
         scroll->setPosition({m_w / 2, m_listCy});
+        scroll->setID("mod-list");
+        scroll->m_contentLayer->setID("content-layer");
         m_listRoot->addChild(scroll);
 
         auto bar = Scrollbar::create(scroll);
         bar->setPosition({m_w / 2 + m_cardW / 2 + 14.f, m_listCy});
+        bar->setID("scrollbar");
         m_listRoot->addChild(bar);
 
         this->updateHeader();
@@ -353,6 +382,7 @@ protected:
             auto pill = makePill(fmt::format("Actualizar todo ({})", upd), COL_UPDATE, 140.f, 26.f);
             m_allBtn = CCMenuItemSpriteExtra::create(pill, this, menu_selector(HubLayer::onUpdateAll));
             m_allBtn->setPosition({m_w - 118.f, m_h - 32.f});
+            m_allBtn->setID("update-all-button");
             m_topMenu->addChild(m_allBtn);
         }
     }
@@ -400,21 +430,25 @@ protected:
     CCNode* makeRow(Row& r) {
         auto card = CCNode::create();
         card->setContentSize({m_cardW, CARD_H});
+        card->setID(r.e.id);   // el id del mod: asi otros mods pueden encontrar cada tarjeta
         r.card = card;
 
         auto bg = roundRect(m_cardW, CARD_H, COL_CARD, 255, 12.f);
         bg->setAnchorPoint({0, 0});
         bg->setPosition({0, 0});
+        bg->setID("background");
         card->addChild(bg);
 
         // caja del icono
         auto box = roundRect(ICON, ICON, {20, 22, 38}, 255, 9.f);
         box->setPosition({32.f, CARD_H / 2});
+        box->setID("icon-box");
         card->addChild(box);
 
         r.iconHolder = CCNode::create();
         r.iconHolder->setPosition({32.f, CARD_H / 2});
         r.iconHolder->addChild(this->makePlaceholder(r.e.name));
+        r.iconHolder->setID("icon");
         card->addChild(r.iconHolder);
 
         // nombre + etiqueta de version
@@ -422,25 +456,30 @@ protected:
         nameLbl->setAnchorPoint({0, .5f});
         nameLbl->setPosition({64.f, CARD_H - 17.f});
         limitNodeWidth(nameLbl, m_cardW - 64.f - 100.f - 70.f, .5f, .2f);
+        nameLbl->setID("name");
         card->addChild(nameLbl);
         r.nameRight = 64.f + nameLbl->getScaledContentWidth();
 
         r.verBg = roundRect(40.f, 14.f, {54, 58, 98}, 255, 5.f);
         r.verBg->setAnchorPoint({0, .5f});
+        r.verBg->setID("version-background");
         card->addChild(r.verBg);
         r.verLbl = CCLabelBMFont::create("", "chatFont.fnt");
         r.verLbl->setScale(.6f);
         r.verLbl->setColor({190, 196, 235});
+        r.verLbl->setID("version");
         card->addChild(r.verLbl);
 
         // descripcion / estado
         r.info = CCLabelBMFont::create("", "chatFont.fnt");
         r.info->setAnchorPoint({0, .5f});
         r.info->setPosition({64.f, 16.f});
+        r.info->setID("description");
         card->addChild(r.info);
 
         r.menu = CCMenu::create();
         r.menu->setPosition({0, 0});
+        r.menu->setID("action-menu");
         card->addChild(r.menu);
 
         // icono (con cache; si falla se marca con un "!" rojo)
@@ -506,6 +545,7 @@ protected:
             );
             r.btn->setTag(static_cast<int>(r.index));
             r.btn->setPosition(pos);
+            r.btn->setID("action-button");
             r.menu->addChild(r.btn);
         };
 
@@ -515,6 +555,7 @@ protected:
             limitNodeSize(spin, {22.f, 22.f}, 1.f, .1f);
             spin->setPosition(pos);
             spin->runAction(CCRepeatForever::create(CCRotateBy::create(1.f, 360.f)));
+            spin->setID("loading-spinner");
             r.card->addChild(spin);
             r.extra = spin;
             return;
@@ -535,6 +576,7 @@ protected:
                 auto pill = makePill("Al dia", {48, 52, 84}, 88.f, 28.f, {150, 156, 195});
                 pill->setAnchorPoint({.5f, .5f});
                 pill->setPosition(pos);
+                pill->setID("up-to-date-label");
                 r.card->addChild(pill);
                 r.extra = pill;
                 break;
@@ -632,6 +674,7 @@ public:
 
     static CCScene* scene() {
         auto s = CCScene::create();
+        s->setID("hub-scene");
         s->addChild(HubLayer::create());
         return s;
     }
